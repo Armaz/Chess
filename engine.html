@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Chess Engine</title></head>
+<body>
+<script>
+let engine = null;
+let busy = false;
+let currentJob = null;
+const queue = [];
+
+function init() {
+    // This loads your local Stockfish WASM file
+    engine = new Worker('stockfish-19-lite-single.js');
+    
+    engine.onmessage = (e) => {
+        const msg = typeof e.data === 'string' ? e.data : (e.data && e.data.data) || '';
+        if (!msg) return;
+        
+        if (msg === 'uciok') { 
+            // Tell the Chess.com script that the engine is ready
+            window.parent.postMessage({ type: 'ready' }, '*');
+            drain(); 
+        }
+        else if (msg.startsWith('bestmove')) {
+            const job = currentJob; 
+            busy = false; 
+            currentJob = null;
+            if (job) {
+                // Send the calculated lines back to Chess.com
+                window.parent.postMessage({ type: 'result', id: job.id, lines: parse(job.lines) }, '*');
+            }
+            drain();
+        } else if (currentJob) {
+            currentJob.lines.push(msg);
+        }
+    };
+    
+    engine.postMessage('uci');
+    engine.postMessage('setoption name MultiPV value 10');
+    engine.postMessage('setoption name Hash value 16');
+}
+
+function drain() {
+    if (busy || queue.length === 0) return;
+    const job = queue.shift(); 
+    busy = true; 
+    currentJob = job;
+    engine.postMessage('position fen ' + job.fen);
+    engine.postMessage('go depth 12');
+}
+
+function parse(lines) {
+    const byMpv = {};
+    for (const line of lines) {
+        if (!line.startsWith('info') || !line.includes(' pv ')) continue;
+        const m = line.match(/multipv (\d+)/);
+        const cp = line.match(/score cp (-?\d+)/);
+        const mate = line.match(/score mate (-?\d+)/);
+        const pv = line.match(/ pv (\S+)/);
+        if (!pv) continue;
+        
+        const idx = m ? parseInt(m[1], 10) : 1;
+        let val;
+        if (mate) val = parseInt(mate[1], 10) > 0 ? 10000 : -10000;
+        else if (cp) val = parseInt(cp[1], 10); 
+        else continue;
+        
+        byMpv[idx] = { move: pv[1].slice(0, 4), cp: val };
+    }
+    
+    const out = Object.values(byMpv);
+    out.sort((a, b) => b.cp - a.cp);
+    return out;
+}
+
+// Listen for requests coming from the Chess.com page
+window.addEventListener('message', (e) => {
+    if (!e.data || e.data.type !== 'analyze') return;
+    queue.push({ id: e.data.id, fen: e.data.fen, lines: [] });
+    drain();
+});
+
+// Start the engine
+init();
+</script>
+</body>
+</html>
